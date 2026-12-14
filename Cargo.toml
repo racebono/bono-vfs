@@ -1,0 +1,49 @@
+[package]
+name = "bono-vfs"
+version = "0.1.0"
+edition = "2024"
+description = "A SQLite VFS that stores bono race sessions compressed on disk, within a size budget per recorded hour"
+license = "MIT"
+repository = "https://github.com/racebono/bono-vfs"
+publish = false
+
+[lib]
+name = "bono_vfs"
+
+[features]
+default = ["bundled", "cli"]
+# Builds SQLite from source, as bono does. Turn off to link the SQLite the application provides.
+bundled = ["libsqlite3-sys/bundled", "rusqlite?/bundled"]
+# The `bvfs` command line tool.
+cli = ["dep:rusqlite"]
+
+[dependencies]
+libsqlite3-sys = "0.38"
+rusqlite = { version = "0.40.2", optional = true, features = ["backup"] }
+zstd = { version = "0.13", default-features = false }
+crc32fast = "1.5"
+rayon = "1.12"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+rusqlite = { version = "0.40.2", features = ["backup"] }
+tempfile = "3"
+rand = "0.9"
+
+[[bin]]
+name = "bvfs"
+required-features = ["cli"]
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+debug = 1
