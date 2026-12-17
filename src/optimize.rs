@@ -14,7 +14,7 @@ use std::ffi::CStr;
 use std::fs::OpenOptions;
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -22,13 +22,14 @@ use libsqlite3_sys as ffi;
 use rayon::prelude::*;
 
 use crate::codec::{Hints, decode_chunk, encode_chunk};
-use crate::container::Container;
+use crate::container::{Container, Options};
 use crate::container::format::base_codec;
 use crate::error::{Error, Result};
+use crate::oslock::OsLock;
 use crate::precision::{Profile, Spec};
 use crate::schema::{Db, Schema};
 use crate::storage::{FileStorage, Storage};
-use crate::vfs::{VFS_NAME, open_container, register};
+use crate::vfs::{VFS_NAME, register};
 
 /// What one pass does.
 #[derive(Clone, Debug)]
@@ -92,6 +93,8 @@ pub struct Outcome {
     /// Why some or all of the [`Spec`] wasn't applied. When it says the file is left for a
     /// later pass, no chunk was coded by this one.
     pub notes: Vec<String>,
+    /// True if the pass stopped early because its cooperative stop flag was set.
+    pub cancelled: bool,
 }
 
 fn run(db: &Db, sql: &str) -> Result<()> {
@@ -99,14 +102,28 @@ fn run(db: &Db, sql: &str) -> Result<()> {
 }
 
 /// The schema of the database in the container, and whether the file was left settled.
-fn read_schema(db: &Db, container: &Container, st: &FileStorage) -> Result<Schema> {
+fn read_schema(db: &Db, container: &Container, st: &FileStorage, seal: bool) -> Result<Schema> {
     let mut mode = String::new();
     db.query("PRAGMA journal_mode", &[], |row| mode = row.text(0).unwrap_or_default())?;
     let wal = mode.eq_ignore_ascii_case("wal");
-    if wal && container.ckpt(st)? & 1 == 1 {
-        // A checkpoint that gets to the end of the log leaves the file whole, and says so. This
-        // kind takes what it can without making a writer or a reader wait
-        let _ = run(db, "PRAGMA wal_checkpoint(PASSIVE)");
+    if wal {
+        if seal {
+            let mut ckpt = None;
+            db.query("PRAGMA wal_checkpoint(TRUNCATE)", &[], |row| {
+                ckpt = Some((row.int(0), row.int(1), row.int(2)));
+            })?;
+            match ckpt {
+                Some((0, log, checkpointed)) if log == checkpointed => {}
+                _ => return Err(Error::Busy),
+            }
+            // SQLite may skip xTruncate when the WAL already has zero frames; settle explicitly
+            // once the WAL is verified empty and unblocked.
+            container.settle(st)?;
+        } else if container.ckpt(st)? & 1 == 1 {
+            // A checkpoint that gets to the end of the log leaves the file whole, and says so. This
+            // kind takes what it can without making a writer or a reader wait
+            let _ = run(db, "PRAGMA wal_checkpoint(PASSIVE)");
+        }
     }
     run(db, "BEGIN")?;
     let schema = (|| {
@@ -209,6 +226,24 @@ fn one_chunk(
 /// Runs one pass over the container at `path`, which other connections, in this process or
 /// others, may have open and be writing to.
 pub fn optimize(path: &str, settings: &Settings) -> Result<Outcome> {
+    optimize_cancellable(path, settings, &AtomicBool::new(false))
+}
+
+/// Runs one pass over the container at `path`, stopping early between chunks and before
+/// compaction once `stop` is set. Any chunks already installed are synced before returning.
+pub fn optimize_cancellable(path: &str, settings: &Settings, stop: &AtomicBool) -> Result<Outcome> {
+    optimize_with_pool(path, settings, stop, None)
+}
+
+fn optimize_with_pool(
+    path: &str,
+    settings: &Settings,
+    stop: &AtomicBool,
+    pool: Option<&rayon::ThreadPool>,
+) -> Result<Outcome> {
+    if stop.load(Ordering::Relaxed) {
+        return Ok(Outcome { cancelled: true, ..Outcome::default() });
+    }
     register(false)?;
     let db = Db::open(path, ffi::SQLITE_OPEN_READWRITE, Some(VFS_NAME))?;
     // SAFETY: the connection is open, and the name is copied before it is closed
@@ -219,17 +254,21 @@ pub fn optimize(path: &str, settings: &Settings) -> Result<Outcome> {
         }
         CStr::from_ptr(name.cast()).to_string_lossy().into_owned()
     };
-    let shared = open_container(&full).ok_or(Error::NotAContainer)?;
-    let container = &shared.container;
     let st = FileStorage(OpenOptions::new().read(true).write(true).open(&full)?);
+    if Container::is_plain_sqlite(&st)? {
+        return Err(Error::NotAContainer);
+    }
+    // Own standalone Container + OsLock so compact() does not take the VFS REGISTRY Container's
+    // state write lock and stall in-process SQLite readers.
+    let container = Container::open(&st, Box::new(OsLock::new(&full)), Options::default())?;
 
     let mut outcome = Outcome::default();
+    let schema = read_schema(&db, &container, &st, settings.seal)?;
+    // Closing may checkpoint: what follows looks at the file as that leaves it
+    drop(db);
     let (Some(bs), Some(cb)) = (container.block_size(&st)?, container.chunk_blocks(&st)?) else {
         return Ok(outcome);
     };
-    let schema = read_schema(&db, container, &st)?;
-    // Closing may checkpoint: what follows looks at the file as that leaves it
-    drop(db);
     if settings.seal {
         container.seal_all(&st)?;
     }
@@ -239,7 +278,7 @@ pub fn optimize(path: &str, settings: &Settings) -> Result<Outcome> {
     outcome.stored_before = stored(container.stats(&st)?);
 
     let steps = match &settings.spec {
-        Some(spec) => make_profile(container, &st, &schema, spec, bs as usize, &mut outcome.notes)?,
+        Some(spec) => make_profile(&container, &st, &schema, spec, bs as usize, &mut outcome.notes)?,
         None => Steps::None,
     };
     let chunks = outcome.logical.div_ceil(bs as u64 * cb as u64);
@@ -259,11 +298,21 @@ pub fn optimize(path: &str, settings: &Settings) -> Result<Outcome> {
     };
     let hints = schema.hints();
 
-    let (coded, before, raced, no_gain, stepped) =
-        (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+    let (coded, before, raced, no_gain, stepped, cancelled) = (
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicBool::new(false),
+    );
     let work = || -> Result<()> {
         (0..upto).into_par_iter().try_for_each(|chunk| -> Result<()> {
-            match one_chunk(container, &st, chunk, &hints, profile, settings.redo)? {
+            if stop.load(Ordering::Relaxed) {
+                cancelled.store(true, Ordering::Relaxed);
+                return Ok(());
+            }
+            match one_chunk(&container, &st, chunk, &hints, profile, settings.redo)? {
                 Done::Coded { stepped: pages } => {
                     coded.fetch_add(1, Ordering::Relaxed);
                     stepped.fetch_add(pages, Ordering::Relaxed);
@@ -276,7 +325,9 @@ pub fn optimize(path: &str, settings: &Settings) -> Result<Outcome> {
             Ok(())
         })
     };
-    let result = if settings.threads == 0 {
+    let result = if let Some(pool) = pool {
+        pool.install(work)
+    } else if settings.threads == 0 {
         work()
     } else {
         let pool = rayon::ThreadPoolBuilder::new()
@@ -290,8 +341,11 @@ pub fn optimize(path: &str, settings: &Settings) -> Result<Outcome> {
     outcome.raced = raced.into_inner();
     outcome.no_gain = no_gain.into_inner();
     outcome.stepped_pages = stepped.into_inner();
+    outcome.cancelled = cancelled.into_inner() || stop.load(Ordering::Relaxed);
     // What was installed stays, whatever stopped the rest
-    if settings.compact {
+    if outcome.cancelled {
+        container.sync(&st)?;
+    } else if settings.compact {
         container.compact(&st)?;
     } else {
         container.sync(&st)?;
@@ -315,6 +369,7 @@ pub fn optimize(path: &str, settings: &Settings) -> Result<Outcome> {
 /// A thread that runs [`optimize`] on a file every so often until it is dropped.
 pub struct Background {
     stop: Arc<AtomicBool>,
+    wake: Arc<(Mutex<bool>, Condvar)>,
     last: Arc<Mutex<Option<Result<Outcome>>>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -323,21 +378,24 @@ impl Background {
     /// Starts passes over `path`, `every` apart. The file has to exist.
     pub fn start(path: &str, settings: Settings, every: Duration) -> Background {
         let stop = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new((Mutex::new(false), Condvar::new()));
         let last = Arc::new(Mutex::new(None));
-        let (path, stopped, slot) = (path.to_owned(), stop.clone(), last.clone());
+        let (path, stopped, sleeper, slot) = (path.to_owned(), stop.clone(), wake.clone(), last.clone());
         let thread = std::thread::spawn(move || {
+            let pool = if settings.threads > 0 {
+                rayon::ThreadPoolBuilder::new().num_threads(settings.threads).build().ok()
+            } else {
+                None
+            };
             while !stopped.load(Ordering::Relaxed) {
-                let result = optimize(&path, &settings);
+                let result = optimize_with_pool(&path, &settings, &stopped, pool.as_ref());
                 *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
-                let mut waited = Duration::ZERO;
-                while waited < every && !stopped.load(Ordering::Relaxed) {
-                    let step = Duration::from_millis(50).min(every - waited);
-                    std::thread::sleep(step);
-                    waited += step;
-                }
+                let (lock, cv) = &*sleeper;
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = cv.wait_timeout_while(guard, every, |done| !*done);
             }
         });
-        Background { stop, last, thread: Some(thread) }
+        Background { stop, wake, last, thread: Some(thread) }
     }
 
     /// What the latest pass did, once one has finished.
@@ -349,6 +407,9 @@ impl Background {
 impl Drop for Background {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        let (lock, cv) = &*self.wake;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cv.notify_all();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

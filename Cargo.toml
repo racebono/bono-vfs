@@ -11,18 +11,20 @@ publish = false
 name = "bono_vfs"
 
 [features]
-default = ["bundled", "cli"]
+default = ["bundled", "cli", "optimize"]
 # Builds SQLite from source, as bono does. Turn off to link the SQLite the application provides.
 bundled = ["libsqlite3-sys/bundled", "rusqlite?/bundled"]
 # The `bvfs` command line tool.
-cli = ["dep:rusqlite"]
+cli = ["dep:rusqlite", "optimize"]
+# Background and offline chunk re-encoding (uses rayon).
+optimize = ["dep:rayon"]
 
 [dependencies]
 libsqlite3-sys = "0.38"
 rusqlite = { version = "0.40.2", optional = true, features = ["backup"] }
 zstd = { version = "0.13", default-features = false }
 crc32fast = "1.5"
-rayon = "1.12"
+rayon = { version = "1.12", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

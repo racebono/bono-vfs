@@ -223,7 +223,7 @@ unsafe fn inner<'a>(file: *mut ffi::sqlite3_file) -> &'a Inner {
 }
 
 /// True if the URI the database was opened with asks for a plain file.
-unsafe fn wants_plain(name: ffi::sqlite3_filename) -> bool {
+unsafe fn wants_plain(name: *const c_char) -> bool {
     // SAFETY: `name` is a database filename from SQLite
     let value = unsafe { ffi::sqlite3_uri_parameter(name, c"bvfs".as_ptr()) };
     if value.is_null() {
@@ -236,7 +236,7 @@ unsafe fn wants_plain(name: ffi::sqlite3_filename) -> bool {
 
 /// How a container made by this open is laid out: `bvfs_chunk_kib` in the URI sets the size of
 /// its chunks, which a container that exists already keeps as they are.
-unsafe fn options_in(name: ffi::sqlite3_filename) -> Options {
+unsafe fn options_in(name: *const c_char) -> Options {
     let mut options = Options::default();
     // SAFETY: `name` is a database filename from SQLite
     let kib = unsafe { ffi::sqlite3_uri_int64(name, c"bvfs_chunk_kib".as_ptr(), 0) };
@@ -254,7 +254,11 @@ fn container_for(path: &str, st: &BaseStorage, options: Options) -> Result<Optio
     let mut registry = registry().lock().unwrap_or_else(|e| e.into_inner());
     registry.retain(|_, shared| shared.strong_count() > 0);
     if let Some(shared) = registry.get(path).and_then(Weak::upgrade) {
-        return Ok(Some(shared));
+        let cached = shared.container.uuid()?;
+        let disk = Container::disk_uuid(st)?;
+        if cached.is_some() && cached == disk {
+            return Ok(Some(shared));
+        }
     }
     match Container::open(st, Box::new(OsLock::new(path)), options) {
         Ok(container) => {
@@ -269,7 +273,7 @@ fn container_for(path: &str, st: &BaseStorage, options: Options) -> Result<Optio
 
 unsafe extern "C" fn x_open(
     vfs: *mut ffi::sqlite3_vfs,
-    name: ffi::sqlite3_filename,
+    name: *const c_char,
     file: *mut ffi::sqlite3_file,
     flags: c_int,
     out_flags: *mut c_int,

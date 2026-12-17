@@ -247,6 +247,29 @@ impl Container {
         Ok(st.read_at(0, &mut magic)? && &magic == SQLITE_MAGIC)
     }
 
+    /// This container's superblock UUID once created, or `None` while empty.
+    pub fn uuid(&self) -> Result<Option<[u8; 16]>> {
+        let state = self.read_state()?;
+        Ok((state.phase == Phase::Ready).then_some(state.sb.uuid))
+    }
+
+    /// The newest valid superblock UUID currently stored in `st`, or `None` if empty/unfinished.
+    pub fn disk_uuid(st: &dyn Storage) -> Result<Option<[u8; 16]>> {
+        if st.size()? == 0 {
+            return Ok(None);
+        }
+        let mut slots = [vec![0u8; SB_SIZE], vec![0u8; SB_SIZE]];
+        st.read_at(0, &mut slots[0])?;
+        st.read_at(SB_SIZE as u64, &mut slots[1])?;
+        let a = Superblock::decode(&slots[0])?;
+        let b = Superblock::decode(&slots[1])?;
+        let sb = match (a, b) {
+            (Some(a), Some(b)) => Some(if a.generation > b.generation { a } else { b }),
+            (a, b) => a.or(b),
+        };
+        Ok(sb.map(|sb| sb.uuid))
+    }
+
     fn read_state(&self) -> Result<RwLockReadGuard<'_, State>> {
         self.state.read().map_err(poisoned)
     }

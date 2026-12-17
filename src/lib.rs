@@ -7,6 +7,7 @@
 pub mod codec;
 pub mod container;
 pub mod error;
+#[cfg(feature = "optimize")]
 pub mod optimize;
 pub mod oslock;
 pub mod precision;

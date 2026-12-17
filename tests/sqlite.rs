@@ -261,6 +261,7 @@ fn only_a_finished_checkpoint_settles_the_file() {
 }
 
 /// A connection that makes a container with chunks small enough for a test to fill many.
+#[cfg(feature = "optimize")]
 fn open_small(path: &Path) -> Connection {
     bono_vfs::register(false).unwrap();
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -273,10 +274,12 @@ fn open_small(path: &Path) -> Connection {
     conn
 }
 
+#[cfg(feature = "optimize")]
 const SAMPLES: &str = "CREATE TABLE IF NOT EXISTS sample (id INTEGER PRIMARY KEY, car INTEGER NOT NULL, at REAL NOT NULL, \
                        speed REAL, load REAL, gear INTEGER, note TEXT)";
 
 /// Rows like a recorder's: a few cars, each with values that drift.
+#[cfg(feature = "optimize")]
 fn record(conn: &mut Connection, rng: &mut StdRng, ticks: usize) {
     let tx = conn.transaction().unwrap();
     let from: i64 = tx.query_row("SELECT count(*) FROM sample", [], |row| row.get(0)).unwrap();
@@ -296,8 +299,10 @@ fn record(conn: &mut Connection, rng: &mut StdRng, ticks: usize) {
     tx.commit().unwrap();
 }
 
+#[cfg(feature = "optimize")]
 type Sample = (i64, i64, u64, Option<u64>, Option<u64>, Option<i64>, Option<String>);
 
+#[cfg(feature = "optimize")]
 fn samples(conn: &Connection) -> Vec<Sample> {
     let bits = |value: Option<f64>| value.map(f64::to_bits);
     let mut query = conn.prepare("SELECT id, car, at, speed, load, gear, note FROM sample ORDER BY id").unwrap();
@@ -310,11 +315,13 @@ fn samples(conn: &Connection) -> Vec<Sample> {
         .collect()
 }
 
+#[cfg(feature = "optimize")]
 fn field(report: &str, name: &str) -> u64 {
     let at = report.find(&format!("{name}=")).unwrap() + name.len() + 1;
     report[at..].split(' ').next().unwrap().parse().unwrap()
 }
 
+#[cfg(feature = "optimize")]
 #[test]
 fn optimizing_keeps_every_byte_and_makes_the_file_smaller() {
     let dir = tempfile::tempdir().unwrap();
@@ -356,6 +363,7 @@ fn optimizing_keeps_every_byte_and_makes_the_file_smaller() {
     assert_eq!(samples(&conn).len(), before.len() + 1800);
 }
 
+#[cfg(feature = "optimize")]
 fn step_spec() -> bono_vfs::precision::Spec {
     bono_vfs::precision::Spec {
         columns: vec![("sample".into(), "speed".into(), 6), ("sample".into(), "load".into(), 1)],
@@ -364,6 +372,7 @@ fn step_spec() -> bono_vfs::precision::Spec {
 }
 
 /// What `step_spec` makes of a row.
+#[cfg(feature = "optimize")]
 fn stepped(row: &Sample) -> Sample {
     let to = |value: Option<u64>, bits: i8| {
         value.map(|value| {
@@ -374,6 +383,7 @@ fn stepped(row: &Sample) -> Sample {
     (row.0, row.1, row.2, to(row.3, 6), to(row.4, 1), row.5, row.6.clone())
 }
 
+#[cfg(feature = "optimize")]
 #[test]
 fn a_profile_moves_the_columns_it_names_to_their_steps_and_nothing_else() {
     let dir = tempfile::tempdir().unwrap();
@@ -411,6 +421,7 @@ fn a_profile_moves_the_columns_it_names_to_their_steps_and_nothing_else() {
     assert_eq!(rows(&conn), before_t);
 }
 
+#[cfg(feature = "optimize")]
 #[test]
 fn optimizing_beside_a_recorder_loses_nothing() {
     let dir = tempfile::tempdir().unwrap();
@@ -467,4 +478,199 @@ fn optimizing_beside_a_recorder_loses_nothing() {
     for (got, was) in end.iter().zip(&last) {
         assert_eq!(*got, stepped(was));
     }
+}
+
+#[test]
+fn registry_replaces_cached_container_when_uuid_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("replaced.db");
+    let other = dir.path().join("other.db");
+
+    // Open container A, grab its Arc<Shared> from the process-global REGISTRY, then drop the SQLite
+    // handle so the file can be replaced on Windows while REGISTRY still holds a live Weak<Shared>.
+    let conn_a = open(&path);
+    conn_a.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v REAL, s TEXT)").unwrap();
+    conn_a.execute("INSERT INTO t (id, v, s) VALUES (1, 1.0, 'from_a')", []).unwrap();
+    let full = conn_a.path().unwrap().to_owned();
+    let held = bono_vfs::vfs::open_container(&full).expect("container registered");
+    drop(conn_a);
+
+    // Container B is built separately with its own superblock UUID and different rows, then closed.
+    let conn_other = open(&other);
+    conn_other.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v REAL, s TEXT)").unwrap();
+    conn_other.execute("INSERT INTO t (id, v, s) VALUES (2, 2.0, 'from_b')", []).unwrap();
+    let expected = rows(&conn_other);
+    drop(conn_other);
+
+    std::fs::remove_file(&path).unwrap();
+    std::fs::rename(&other, &path).unwrap();
+
+    let conn_b = open(&path);
+    assert_eq!(rows(&conn_b), expected);
+    integrity(&conn_b);
+    drop(conn_b);
+    drop(held);
+}
+
+#[cfg(feature = "optimize")]
+#[test]
+fn optimize_uses_standalone_container_and_does_not_block_vfs_readers() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("live.db");
+    let mut writer = open_small(&path);
+    wal(&writer);
+    writer.execute_batch(SAMPLES).unwrap();
+    writer.execute_batch("PRAGMA wal_autocheckpoint=60").unwrap();
+    let mut rng = StdRng::seed_from_u64(41);
+    for _ in 0..18 {
+        record(&mut writer, &mut rng, 400);
+    }
+
+    let stop_reader = Arc::new(AtomicBool::new(false));
+    let reader_stop = stop_reader.clone();
+    let reader_path = path.clone();
+    let reader_thread = std::thread::spawn(move || {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags_and_vfs(&reader_path, flags, bono_vfs::VFS_NAME).unwrap();
+        conn.busy_timeout(Duration::from_secs(2)).unwrap();
+        let mut queries = 0u64;
+        let mut max_latency = Duration::ZERO;
+        while !reader_stop.load(Ordering::Relaxed) {
+            let started = Instant::now();
+            let count: i64 = conn.query_row("SELECT count(*) FROM sample", [], |r| r.get(0)).unwrap();
+            assert!(count > 0);
+            max_latency = max_latency.max(started.elapsed());
+            queries += 1;
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        (queries, max_latency)
+    });
+
+    let mut settings = bono_vfs::optimize::Settings::recording(Some(step_spec()));
+    settings.tail_chunks = 1;
+    settings.compact_above = 1;
+    let background =
+        bono_vfs::optimize::Background::start(path.to_str().unwrap(), settings, Duration::from_millis(20));
+
+    let mut coded = 0;
+    for _ in 0..200 {
+        record(&mut writer, &mut rng, 100);
+        if let Some(Ok(outcome)) = background.take_last() {
+            coded += outcome.coded;
+            if coded > 0 {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(background);
+    stop_reader.store(true, Ordering::Relaxed);
+    let (queries, max_latency) = reader_thread.join().unwrap();
+    assert!(coded > 0, "background pass never coded a chunk");
+    assert!(queries > 10, "reader barely ran: {queries}");
+    assert!(max_latency < Duration::from_millis(500), "reader stalled for {max_latency:?}");
+    drop(writer);
+
+    let finished = bono_vfs::optimize::optimize(
+        path.to_str().unwrap(),
+        &bono_vfs::optimize::Settings::finished(Some(step_spec())),
+    )
+    .unwrap();
+    assert!(finished.notes.is_empty(), "{finished:?}");
+    let check = open_small(&path);
+    integrity(&check);
+}
+
+#[cfg(feature = "optimize")]
+#[test]
+fn finished_seal_returns_busy_when_reader_holds_transaction_and_settles_zero_frame_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("seal.db");
+    let mut conn = open_small(&path);
+    wal(&conn);
+    conn.execute_batch(SAMPLES).unwrap();
+    let mut rng = StdRng::seed_from_u64(51);
+    for _ in 0..8 {
+        record(&mut conn, &mut rng, 300);
+    }
+
+    // Hold an open read transaction while uncheckpointed WAL frames exist.
+    let reader = open_small(&path);
+    reader.execute_batch("BEGIN; SELECT count(*) FROM sample;").unwrap();
+    record(&mut conn, &mut rng, 100);
+
+    let mut settings = bono_vfs::optimize::Settings::finished(Some(step_spec()));
+    settings.threads = 2;
+    let err = bono_vfs::optimize::optimize(path.to_str().unwrap(), &settings).unwrap_err();
+    assert!(matches!(err, bono_vfs::Error::Busy), "expected Busy, got {err:?}");
+
+    // Release active read transaction and leave a 0-frame WAL where SQLite may skip xTruncate.
+    reader.execute_batch("COMMIT").unwrap();
+    drop(reader);
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    drop(conn);
+
+    // Dirty ckpt odd directly via a non-settled container write, then verify finished optimize settles even on 0-frame WAL.
+    let st = FileStorage(std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap());
+    let container = Container::open(&st, Box::new(OsLock::new(&path)), Options::default()).unwrap();
+    let size = container.size(&st).unwrap();
+    let mut page1 = Box::new_uninit_slice(4096);
+    let (data, ok) = container.read(&st, 0, &mut page1).unwrap();
+    assert!(ok && size >= 4096);
+    container.write(&st, 0, data).unwrap();
+    assert_eq!(container.ckpt(&st).unwrap() & 1, 1);
+    drop(container);
+    drop(st);
+
+    let outcome = bono_vfs::optimize::optimize(path.to_str().unwrap(), &settings).unwrap();
+    assert!(outcome.notes.is_empty(), "{outcome:?}");
+    let check = open_small(&path);
+    assert!(stats(&check).contains("settled=true"), "{}", stats(&check));
+    integrity(&check);
+}
+
+#[cfg(feature = "optimize")]
+#[test]
+fn optimize_cancellable_stops_early_and_preserves_integrity() {
+    use std::sync::atomic::AtomicBool;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cancel.db");
+    let mut conn = open_small(&path);
+    wal(&conn);
+    conn.execute_batch(SAMPLES).unwrap();
+    let mut rng = StdRng::seed_from_u64(61);
+    for _ in 0..12 {
+        record(&mut conn, &mut rng, 400);
+    }
+    let before = samples(&conn);
+    drop(conn);
+
+    let stop = AtomicBool::new(true);
+    let mut settings = bono_vfs::optimize::Settings::finished(None);
+    settings.threads = 1;
+    let outcome = bono_vfs::optimize::optimize_cancellable(path.to_str().unwrap(), &settings, &stop).unwrap();
+    assert!(outcome.cancelled, "{outcome:?}");
+    assert_eq!(outcome.coded, 0, "{outcome:?}");
+
+    // Mid-pass cancellation also leaves installed chunks intact and skips compact().
+    let stop_mid = std::sync::Arc::new(AtomicBool::new(false));
+    let trip = stop_mid.clone();
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        trip.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    let mid = bono_vfs::optimize::optimize_cancellable(path.to_str().unwrap(), &settings, &stop_mid).unwrap();
+    stopper.join().unwrap();
+    let _ = mid.cancelled;
+
+    let check = open_small(&path);
+    integrity(&check);
+    assert_eq!(samples(&check), before);
 }
