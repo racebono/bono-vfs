@@ -113,16 +113,15 @@ fn read_schema(db: &Db, container: &Container, st: &dyn Storage, seal: bool) -> 
                 ckpt = Some((row.int(0), row.int(1), row.int(2)));
             })?;
             match ckpt {
-                Some((0, 0, 0)) => {
-                    // SQLite may skip xTruncate when the WAL already has zero frames; settle only
-                    // if no concurrent writer appended to the container since before the check.
-                    if !container.settle_if_unchanged(st, before_seq)? {
-                        return Err(Error::Busy);
-                    }
-                }
-                Some((0, log, checkpointed)) if log > 0 && log == checkpointed => {
-                    // SQLite ran xTruncate under WAL_CKPT_LOCK; reject if a writer dirtied it again.
-                    if container.ckpt(st)? & 1 == 1 {
+                Some((0, log, checkpointed)) if log >= 0 && log == checkpointed => {
+                    // On TRUNCATE, SQLite resets mxFrame to 0 and reports (0, 0, 0) even when
+                    // frames were checkpointed (and io_truncate has already settled `ckpt` to
+                    // even). Only if `ckpt` is still odd (e.g., an empty WAL skipped xTruncate,
+                    // or a concurrent writer dirtied the container) do we attempt to settle — and
+                    // only if no writer appended since `before_seq`.
+                    if container.ckpt(st)? & 1 == 1
+                        && !container.settle_if_unchanged(st, before_seq)?
+                    {
                         return Err(Error::Busy);
                     }
                 }
@@ -263,11 +262,12 @@ fn optimize_with_pool(
         }
         CStr::from_ptr(name.cast()).to_string_lossy().into_owned()
     };
-    let Some(shared) = open_container(&full) else {
+    // Keep `_shared` alive past `st` (dropped in reverse order) so `REGISTRY` retains `Shared`
+    // and its cached Unix `storage_fd` for any in-process connection opened during this pass.
+    let Some(_shared) = open_container(&full) else {
         return Err(Error::NotAContainer);
     };
-    let st = open_storage(&shared)?;
-    drop(shared);
+    let st = open_storage(&_shared)?;
     if Container::is_plain_sqlite(&st)? {
         return Err(Error::NotAContainer);
     }

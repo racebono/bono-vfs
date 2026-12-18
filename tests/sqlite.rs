@@ -708,3 +708,71 @@ fn settle_if_unchanged_rejects_concurrent_write_and_accepts_quiet_container() {
     assert!(container.settle_if_unchanged(&st, fresh_seq).unwrap());
     assert_eq!(container.ckpt(&st).unwrap() & 1, 0);
 }
+
+#[cfg(feature = "optimize")]
+#[test]
+fn finished_optimize_succeeds_on_first_pass_with_uncheckpointed_wal_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("uncheckpointed_wal.db");
+    let mut conn = open_small(&path);
+    wal(&conn);
+    conn.execute_batch("PRAGMA wal_autocheckpoint=0;").unwrap();
+    conn.execute_batch(SAMPLES).unwrap();
+    let mut rng = StdRng::seed_from_u64(71);
+    for _ in 0..8 {
+        record(&mut conn, &mut rng, 400);
+    }
+    let wal_path = dir.path().join("uncheckpointed_wal.db-wal");
+    assert!(std::fs::metadata(&wal_path).unwrap().len() > 0, "expected uncheckpointed WAL frames");
+
+    // Keep `conn` open with no active transaction so `-wal` still holds frames when optimize runs.
+    let mut settings = bono_vfs::optimize::Settings::finished(Some(step_spec()));
+    settings.threads = 2;
+    let outcome = bono_vfs::optimize::optimize(path.to_str().unwrap(), &settings)
+        .expect("finished optimize must succeed on first pass even when WAL has frames");
+    assert!(outcome.notes.is_empty(), "{outcome:?}");
+    assert!(stats(&conn).contains("settled=true"), "{}", stats(&conn));
+    integrity(&conn);
+    drop(conn);
+}
+
+#[cfg(feature = "optimize")]
+#[test]
+fn optimize_reports_extended_corruptfs_error_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("corrupt_ext.db");
+    let mut conn = open_small(&path);
+    wal(&conn);
+    conn.execute_batch(SAMPLES).unwrap();
+    let mut rng = StdRng::seed_from_u64(81);
+    for _ in 0..8 {
+        record(&mut conn, &mut rng, 400);
+    }
+    drop(conn);
+
+    // Seal chunks and table blocks into the superblock first so payload corruption hits a
+    // committed extent/table block rather than a crash-recoverable uncommitted log tail.
+    let settings = bono_vfs::optimize::Settings::finished(None);
+    let sealed = bono_vfs::optimize::optimize(path.to_str().unwrap(), &settings).unwrap();
+    assert!(sealed.chunks > 0);
+
+    let mut bytes = std::fs::read(&path).unwrap();
+    assert!(bytes.starts_with(b"BONOVFS1"));
+    assert!(bytes.len() > 16_384);
+    for b in &mut bytes[16_384..] {
+        *b ^= 0xFF;
+    }
+    std::fs::write(&path, &bytes).unwrap();
+
+    let err = bono_vfs::optimize::optimize(path.to_str().unwrap(), &settings).unwrap_err();
+    match err {
+        bono_vfs::Error::Sqlite(code) => {
+            assert_eq!(
+                code,
+                libsqlite3_sys::SQLITE_IOERR_CORRUPTFS,
+                "expected extended SQLITE_IOERR_CORRUPTFS (8458), got {code}"
+            );
+        }
+        other => panic!("expected SQLITE_IOERR_CORRUPTFS, got {other:?}"),
+    }
+}

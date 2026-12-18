@@ -33,10 +33,19 @@ impl Db {
         };
         let db = Db(db);
         if rc != ffi::SQLITE_OK {
-            return Err(Error::Sqlite(rc));
+            let ext = if !db.0.is_null() {
+                // SAFETY: `db.0` is the failed handle returned by `sqlite3_open_v2`.
+                unsafe { ffi::sqlite3_extended_errcode(db.0) }
+            } else {
+                rc
+            };
+            return Err(Error::Sqlite(ext));
         }
         // SAFETY: the connection is open
-        unsafe { ffi::sqlite3_busy_timeout(db.0, 5000) };
+        unsafe {
+            ffi::sqlite3_extended_result_codes(db.0, 1);
+            ffi::sqlite3_busy_timeout(db.0, 5000);
+        }
         Ok(db)
     }
 
