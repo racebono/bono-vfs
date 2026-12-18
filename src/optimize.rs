@@ -231,16 +231,48 @@ fn one_chunk(
     }
 }
 
+/// Chunk-level progress reported by [`optimize_with_progress`].
+#[derive(Default, Debug)]
+pub struct Progress {
+    done: AtomicU64,
+    total: AtomicU64,
+}
+
+impl Progress {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn done(&self) -> u64 {
+        self.done.load(Ordering::Relaxed)
+    }
+
+    pub fn total(&self) -> u64 {
+        self.total.load(Ordering::Relaxed)
+    }
+}
+
 /// Runs one pass over the container at `path`, which other connections, in this process or
 /// others, may have open and be writing to.
 pub fn optimize(path: &str, settings: &Settings) -> Result<Outcome> {
-    optimize_cancellable(path, settings, &AtomicBool::new(false))
+    optimize_with_progress(path, settings, &AtomicBool::new(false), None)
 }
 
 /// Runs one pass over the container at `path`, stopping early between chunks and before
 /// compaction once `stop` is set. Any chunks already installed are synced before returning.
 pub fn optimize_cancellable(path: &str, settings: &Settings, stop: &AtomicBool) -> Result<Outcome> {
-    optimize_with_pool(path, settings, stop, None)
+    optimize_with_progress(path, settings, stop, None)
+}
+
+/// Runs one pass over the container at `path`, stopping early once `stop` is set and reporting
+/// chunk counts into `progress` when provided.
+pub fn optimize_with_progress(
+    path: &str,
+    settings: &Settings,
+    stop: &AtomicBool,
+    progress: Option<&Progress>,
+) -> Result<Outcome> {
+    optimize_with_pool(path, settings, stop, None, progress)
 }
 
 fn optimize_with_pool(
@@ -248,7 +280,12 @@ fn optimize_with_pool(
     settings: &Settings,
     stop: &AtomicBool,
     pool: Option<&rayon::ThreadPool>,
+    progress: Option<&Progress>,
 ) -> Result<Outcome> {
+    if let Some(p) = progress {
+        p.done.store(0, Ordering::Relaxed);
+        p.total.store(0, Ordering::Relaxed);
+    }
     if stop.load(Ordering::Relaxed) {
         return Ok(Outcome { cancelled: true, ..Outcome::default() });
     }
@@ -310,6 +347,10 @@ fn optimize_with_pool(
         }
     };
     let hints = schema.hints();
+    if let Some(p) = progress {
+        p.total.store(upto, Ordering::Relaxed);
+        p.done.store(0, Ordering::Relaxed);
+    }
 
     let (coded, before, raced, no_gain, stepped, cancelled) = (
         AtomicU64::new(0),
@@ -334,6 +375,9 @@ fn optimize_with_pool(
                 Done::Raced => drop(raced.fetch_add(1, Ordering::Relaxed)),
                 Done::NoGain => drop(no_gain.fetch_add(1, Ordering::Relaxed)),
                 Done::Empty => {}
+            }
+            if let Some(p) = progress {
+                p.done.fetch_add(1, Ordering::Relaxed);
             }
             Ok(())
         })
@@ -403,7 +447,7 @@ impl Background {
                 None
             };
             while !stopped.load(Ordering::Relaxed) {
-                let result = optimize_with_pool(&path, &settings, &stopped, pool.as_ref());
+                let result = optimize_with_pool(&path, &settings, &stopped, pool.as_ref(), None);
                 *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
                 let (lock, cv) = &*sleeper;
                 let guard = lock.lock().unwrap_or_else(|e| e.into_inner());

@@ -776,3 +776,68 @@ fn optimize_reports_extended_corruptfs_error_code() {
         other => panic!("expected SQLITE_IOERR_CORRUPTFS, got {other:?}"),
     }
 }
+
+#[cfg(feature = "optimize")]
+#[test]
+fn optimize_with_progress_reports_all_chunks() {
+    use std::sync::atomic::AtomicBool;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("progress_all.db");
+    let mut conn = open_small(&path);
+    wal(&conn);
+    conn.execute_batch(SAMPLES).unwrap();
+    let mut rng = StdRng::seed_from_u64(91);
+    for _ in 0..12 {
+        record(&mut conn, &mut rng, 400);
+    }
+    drop(conn);
+
+    let stop = AtomicBool::new(false);
+    let progress = bono_vfs::optimize::Progress::new();
+    let mut settings = bono_vfs::optimize::Settings::finished(Some(step_spec()));
+    settings.threads = 2;
+    let outcome = bono_vfs::optimize::optimize_with_progress(
+        path.to_str().unwrap(),
+        &settings,
+        &stop,
+        Some(&progress),
+    )
+    .unwrap();
+    assert!(outcome.chunks > 1, "expected multi-chunk container, got {}", outcome.chunks);
+    assert_eq!(progress.total(), outcome.chunks);
+    assert_eq!(progress.done(), progress.total());
+}
+
+#[cfg(feature = "optimize")]
+#[test]
+fn optimize_with_progress_stops_on_cancel() {
+    use std::sync::atomic::AtomicBool;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("progress_cancel.db");
+    let mut conn = open_small(&path);
+    wal(&conn);
+    conn.execute_batch(SAMPLES).unwrap();
+    let mut rng = StdRng::seed_from_u64(92);
+    for _ in 0..12 {
+        record(&mut conn, &mut rng, 400);
+    }
+    drop(conn);
+
+    // Pre-set stop after schema/seal is not easy without a hook, so test immediate cancel:
+    // stop=true before optimize returns cancelled=true with done==0.
+    let stop = AtomicBool::new(true);
+    let progress = bono_vfs::optimize::Progress::new();
+    let mut settings = bono_vfs::optimize::Settings::finished(Some(step_spec()));
+    settings.threads = 2;
+    let outcome = bono_vfs::optimize::optimize_with_progress(
+        path.to_str().unwrap(),
+        &settings,
+        &stop,
+        Some(&progress),
+    )
+    .unwrap();
+    assert!(outcome.cancelled);
+    assert_eq!(progress.done(), 0);
+}
