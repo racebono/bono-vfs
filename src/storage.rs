@@ -28,7 +28,51 @@ pub trait ProcessLock: Send + Sync {
 /// A file opened by this crate itself, for the tools and tests that don't go through SQLite.
 pub struct FileStorage(pub File);
 
+/// A shared handle to a file, used so Unix callers can keep an fd alive alongside in-process
+/// SQLite connections without cancelling POSIX `fcntl` locks on close.
+#[derive(Clone)]
+pub struct SharedFileStorage(pub Arc<File>);
+
 impl Storage for FileStorage {
+    fn read_at(&self, mut off: u64, mut buf: &mut [u8]) -> Result<bool> {
+        while !buf.is_empty() {
+            let n = read_at(&self.0, buf, off)?;
+            if n == 0 {
+                buf.fill(0);
+                return Ok(false);
+            }
+            buf = &mut buf[n..];
+            off += n as u64;
+        }
+        Ok(true)
+    }
+
+    fn write_at(&self, mut off: u64, mut buf: &[u8]) -> Result<()> {
+        while !buf.is_empty() {
+            let n = write_at(&self.0, buf, off)?;
+            if n == 0 {
+                return Err(Error::Io(std::io::ErrorKind::WriteZero.into()));
+            }
+            buf = &buf[n..];
+            off += n as u64;
+        }
+        Ok(())
+    }
+
+    fn sync(&self) -> Result<()> {
+        Ok(self.0.sync_data()?)
+    }
+
+    fn size(&self) -> Result<u64> {
+        Ok(self.0.metadata()?.len())
+    }
+
+    fn truncate(&self, size: u64) -> Result<()> {
+        Ok(self.0.set_len(size)?)
+    }
+}
+
+impl Storage for SharedFileStorage {
     fn read_at(&self, mut off: u64, mut buf: &mut [u8]) -> Result<bool> {
         while !buf.is_empty() {
             let n = read_at(&self.0, buf, off)?;

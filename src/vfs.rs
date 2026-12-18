@@ -72,6 +72,30 @@ pub fn register(make_default: bool) -> Result<()> {
 pub struct Shared {
     pub container: Container,
     pub path: String,
+    /// On Unix, closing any fd on an inode cancels all POSIX `fcntl` locks in the process;
+    /// caching the optimizer's fd here keeps it open until the last in-process VFS handle closes.
+    #[cfg(unix)]
+    storage_fd: Mutex<Option<Arc<std::fs::File>>>,
+}
+
+/// Opens a read-write [`crate::storage::SharedFileStorage`] for `shared`'s container path.
+#[cfg(feature = "optimize")]
+pub(crate) fn open_storage(shared: &Shared) -> Result<crate::storage::SharedFileStorage> {
+    #[cfg(unix)]
+    {
+        let mut slot = shared.storage_fd.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(file) = slot.as_ref() {
+            return Ok(crate::storage::SharedFileStorage(file.clone()));
+        }
+        let file = Arc::new(std::fs::OpenOptions::new().read(true).write(true).open(&shared.path)?);
+        *slot = Some(file.clone());
+        Ok(crate::storage::SharedFileStorage(file))
+    }
+    #[cfg(not(unix))]
+    {
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(&shared.path)?;
+        Ok(crate::storage::SharedFileStorage(Arc::new(file)))
+    }
 }
 
 /// The containers open in this process, by the full path SQLite gave.
@@ -262,7 +286,12 @@ fn container_for(path: &str, st: &BaseStorage, options: Options) -> Result<Optio
     }
     match Container::open(st, Box::new(OsLock::new(path)), options) {
         Ok(container) => {
-            let shared = Arc::new(Shared { container, path: path.to_owned() });
+            let shared = Arc::new(Shared {
+                container,
+                path: path.to_owned(),
+                #[cfg(unix)]
+                storage_fd: Mutex::new(None),
+            });
             registry.insert(path.to_owned(), Arc::downgrade(&shared));
             Ok(Some(shared))
         }

@@ -11,7 +11,6 @@
 //! nothing else is touched.
 
 use std::ffi::CStr;
-use std::fs::OpenOptions;
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -28,8 +27,8 @@ use crate::error::{Error, Result};
 use crate::oslock::OsLock;
 use crate::precision::{Profile, Spec};
 use crate::schema::{Db, Schema};
-use crate::storage::{FileStorage, Storage};
-use crate::vfs::{VFS_NAME, register};
+use crate::storage::Storage;
+use crate::vfs::{VFS_NAME, open_container, open_storage, register};
 
 /// What one pass does.
 #[derive(Clone, Debug)]
@@ -102,23 +101,33 @@ fn run(db: &Db, sql: &str) -> Result<()> {
 }
 
 /// The schema of the database in the container, and whether the file was left settled.
-fn read_schema(db: &Db, container: &Container, st: &FileStorage, seal: bool) -> Result<Schema> {
+fn read_schema(db: &Db, container: &Container, st: &dyn Storage, seal: bool) -> Result<Schema> {
     let mut mode = String::new();
     db.query("PRAGMA journal_mode", &[], |row| mode = row.text(0).unwrap_or_default())?;
     let wal = mode.eq_ignore_ascii_case("wal");
     if wal {
         if seal {
+            let before_seq = container.next_seq(st)?;
             let mut ckpt = None;
             db.query("PRAGMA wal_checkpoint(TRUNCATE)", &[], |row| {
                 ckpt = Some((row.int(0), row.int(1), row.int(2)));
             })?;
             match ckpt {
-                Some((0, log, checkpointed)) if log == checkpointed => {}
+                Some((0, 0, 0)) => {
+                    // SQLite may skip xTruncate when the WAL already has zero frames; settle only
+                    // if no concurrent writer appended to the container since before the check.
+                    if !container.settle_if_unchanged(st, before_seq)? {
+                        return Err(Error::Busy);
+                    }
+                }
+                Some((0, log, checkpointed)) if log > 0 && log == checkpointed => {
+                    // SQLite ran xTruncate under WAL_CKPT_LOCK; reject if a writer dirtied it again.
+                    if container.ckpt(st)? & 1 == 1 {
+                        return Err(Error::Busy);
+                    }
+                }
                 _ => return Err(Error::Busy),
             }
-            // SQLite may skip xTruncate when the WAL already has zero frames; settle explicitly
-            // once the WAL is verified empty and unblocked.
-            container.settle(st)?;
         } else if container.ckpt(st)? & 1 == 1 {
             // A checkpoint that gets to the end of the log leaves the file whole, and says so. This
             // kind takes what it can without making a writer or a reader wait
@@ -153,7 +162,7 @@ enum Steps {
 /// The profile for the file as it is now.
 fn make_profile(
     container: &Container,
-    st: &FileStorage,
+    st: &dyn Storage,
     schema: &Schema,
     spec: &Spec,
     block_size: usize,
@@ -191,7 +200,7 @@ enum Done {
 
 fn one_chunk(
     container: &Container,
-    st: &FileStorage,
+    st: &dyn Storage,
     chunk: u64,
     hints: &Hints,
     profile: Option<(&Profile, u32)>,
@@ -254,7 +263,11 @@ fn optimize_with_pool(
         }
         CStr::from_ptr(name.cast()).to_string_lossy().into_owned()
     };
-    let st = FileStorage(OpenOptions::new().read(true).write(true).open(&full)?);
+    let Some(shared) = open_container(&full) else {
+        return Err(Error::NotAContainer);
+    };
+    let st = open_storage(&shared)?;
+    drop(shared);
     if Container::is_plain_sqlite(&st)? {
         return Err(Error::NotAContainer);
     }
@@ -355,7 +368,9 @@ fn optimize_with_pool(
             // Live bytes: chunks + overlays + table blocks + active log (~256 KiB/segment)
             let live = stored(stats.clone()) + stats.table_bytes + stats.log_segments * (256 << 10);
             let dead = physical.saturating_sub(live);
-            if dead >= settings.compact_above && dead > live {
+            if stop.load(Ordering::Relaxed) {
+                outcome.cancelled = true;
+            } else if dead >= settings.compact_above && dead > live {
                 container.compact(&st)?;
             }
         }

@@ -325,6 +325,11 @@ impl Container {
         Ok(self.current(st)?.view_ckpt())
     }
 
+    /// The log sequence counter as of now.
+    pub fn next_seq(&self, st: &dyn Storage) -> Result<u64> {
+        Ok(self.current(st)?.next_seq)
+    }
+
     /// Fills `buf` from `off` of the logical file and returns it as initialized bytes, along with
     /// `true` if the whole buffer lay within the file or `false` (with the rest zeroed) if the
     /// file ended first.
@@ -873,6 +878,26 @@ impl Container {
             state.publish(st)?;
         }
         Ok(())
+    }
+
+    /// Marks the container settled only if no records were appended since `expected_seq` was read.
+    ///
+    /// Returns `Ok(true)` if settled (or already empty/settled) and `Ok(false)` if another writer
+    /// advanced the log sequence counter in between.
+    pub fn settle_if_unchanged(&self, st: &dyn Storage, expected_seq: u64) -> Result<bool> {
+        let _writing = self.begin_write()?;
+        let mut state = self.write_state()?;
+        if !self.prepare_write(st, &mut state)? {
+            return Ok(true);
+        }
+        if state.next_seq != expected_seq {
+            return Ok(false);
+        }
+        if state.ckpt & 1 == 1 {
+            state.ckpt = state.ckpt.wrapping_add(1);
+            state.publish(st)?;
+        }
+        Ok(true)
     }
 
     /// Moves everything out of the log into chunks, and syncs. For when a file is done with.

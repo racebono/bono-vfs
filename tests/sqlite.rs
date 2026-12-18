@@ -674,3 +674,37 @@ fn optimize_cancellable_stops_early_and_preserves_integrity() {
     integrity(&check);
     assert_eq!(samples(&check), before);
 }
+
+#[cfg(feature = "optimize")]
+#[test]
+fn settle_if_unchanged_rejects_concurrent_write_and_accepts_quiet_container() {
+    use bono_vfs::container::{Container, Options};
+    use bono_vfs::oslock::OsLock;
+    use bono_vfs::storage::FileStorage;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settle_cas.db");
+    let conn = open_small(&path);
+    conn.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v REAL)").unwrap();
+    conn.execute("INSERT INTO t (id, v) VALUES (1, 1.0)", []).unwrap();
+    drop(conn);
+
+    let st = FileStorage(std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap());
+    let container = Container::open(&st, Box::new(OsLock::new(&path)), Options::default()).unwrap();
+    let mut page1 = Box::new_uninit_slice(4096);
+    let (data, ok) = container.read(&st, 0, &mut page1).unwrap();
+    assert!(ok);
+    let page_copy = data.to_vec();
+
+    // Dirty ckpt odd and snapshot next_seq, then simulate a concurrent write advancing next_seq.
+    container.write(&st, 0, &page_copy).unwrap();
+    let stale_seq = container.next_seq(&st).unwrap();
+    container.write(&st, 0, &page_copy).unwrap();
+    assert!(!container.settle_if_unchanged(&st, stale_seq).unwrap());
+    assert_eq!(container.ckpt(&st).unwrap() & 1, 1);
+
+    // With the current next_seq and no intervening write, settle succeeds.
+    let fresh_seq = container.next_seq(&st).unwrap();
+    assert!(container.settle_if_unchanged(&st, fresh_seq).unwrap());
+    assert_eq!(container.ckpt(&st).unwrap() & 1, 0);
+}
